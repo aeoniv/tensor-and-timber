@@ -564,28 +564,75 @@ async function analyzeViaDirectHuggingFace(
   };
 }
 
+let lastWarmUpTs = 0;
+
+export function warmUpRoomBackend(): void {
+  const now = Date.now();
+  if (now - lastWarmUpTs < 60_000) return;
+  lastWarmUpTs = now;
+  fetch(`${HOSTED_SPACE_BACKEND}/api/health`, { method: 'GET', mode: 'cors' }).catch(() => {
+    // Silent wake-up ping while Space boots from SLEEPING
+  });
+}
+
+async function compressImageForUpload(dataUrl: string, maxDim: number = 1280): Promise<string> {
+  if (typeof document === 'undefined') return dataUrl;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || 800;
+        const h = img.naturalHeight || 600;
+        const scale = Math.min(1, maxDim / Math.max(w, h));
+        const tw = Math.max(1, Math.round(w * scale));
+        const th = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, tw, th);
+        ctx.drawImage(img, 0, 0, tw, th);
+        resolve(canvas.toDataURL('image/jpeg', 0.86));
+      } catch {
+        resolve(dataUrl);
+      }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 export async function analyzeEmptyRoomPhoto(
   req: AnalyzeRoomRequest,
   onProgress?: (msg: string, pct: number) => void
 ): Promise<RoomAnalysisResult> {
   const endpoints = getBackendEndpoints();
+  const compactImage = await compressImageForUpload(req.imageDataUrl, 1280);
 
   for (const ep of endpoints) {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    const isHostedSpace = ep.includes('hf.space');
+    const maxAttempts = isHostedSpace ? 8 : 2;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
         if (onProgress) {
           onProgress(
             attempt > 0
-              ? 'Acordando motor de IA 3D na nuvem (aguarde alguns segundos)...'
-              : 'Conectando ao servidor Hugging Face PRO (MoGe-2 + Qwen2-VL)...',
-            attempt > 0 ? 25 : 20
+              ? `Iniciando motor 3D na nuvem (tentativa ${attempt + 1}/${maxAttempts})...`
+              : 'Analisando foto e calculando modulação 3D...',
+            Math.min(55, 18 + attempt * 5)
           );
         }
         const res = await fetch(ep, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            image: req.imageDataUrl,
+            image: compactImage,
             roomType: req.roomType,
             referenceType: req.referenceType,
             referenceValueCm: req.referenceValueCm,
@@ -600,8 +647,8 @@ export async function analyzeEmptyRoomPhoto(
             if (onProgress) onProgress('Ambiente analisado e módulos 3D calibrados!', 100);
             return data;
           }
-        } else if (res.status === 503 && attempt === 0) {
-          await new Promise((r) => setTimeout(r, 4500));
+        } else if ((res.status === 503 || res.status === 504) && attempt < maxAttempts - 1) {
+          await new Promise((r) => setTimeout(r, 5000));
           continue;
         } else if (res.status === 502 || res.status === 400) {
           const errBody = await res.json().catch(() => ({}));
@@ -611,8 +658,17 @@ export async function analyzeEmptyRoomPhoto(
         }
         break;
       } catch (e: any) {
-        if (e instanceof Error && !String(e.message).includes('fetch') && !String(e.message).includes('NetworkError') && !String(e.message).includes('Failed to')) {
+        const msg = String(e?.message || '');
+        const isNetworkWakeup = msg.includes('fetch') || msg.includes('NetworkError') || msg.includes('Failed to');
+        if (!isNetworkWakeup && e instanceof Error) {
           throw e;
+        }
+        if (isHostedSpace && attempt < maxAttempts - 1) {
+          if (onProgress) {
+            onProgress(`Acordando servidor 3D (aguarde ~15–30s)...`, Math.min(50, 20 + attempt * 5));
+          }
+          await new Promise((r) => setTimeout(r, 5000));
+          continue;
         }
         console.warn(`[RoomAnalyzer] Backend ${ep} unreachable, trying next...`, e);
         break;

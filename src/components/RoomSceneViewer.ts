@@ -84,9 +84,6 @@ export class RoomSceneViewer {
     this.scene.add(this.rootGroup);
     this.gltfLoader = new GLTFLoader();
 
-    const initGrid = new THREE.GridHelper(5, 20, 0xcbd5e1, 0xe2e8f0);
-    this.rootGroup.add(initGrid);
-
     window.addEventListener('resize', this.handleResize);
     this.animate();
   }

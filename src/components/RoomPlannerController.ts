@@ -14,6 +14,7 @@ import {
 } from '../data/pricingCatalog';
 import {
   analyzeEmptyRoomPhoto,
+  warmUpRoomBackend,
   RoomAnalysisResult,
   RoomType,
   ReferenceMeasureType,
@@ -125,7 +126,8 @@ export class RoomPlannerController {
     }
     this.bindEvents();
     this.updateChipsForRoom();
-    this.startBlankRoomProject(true);
+    this.refreshSummaryDisplay();
+    warmUpRoomBackend();
   }
 
   private getEffectiveCarcassId(): string {
@@ -161,9 +163,6 @@ export class RoomPlannerController {
           this.carcassFinishId = 'branco-ultra';
         }
         this.updateChipsForRoom();
-        if (!this.photoDataUrl && this.currentAnalysis?.aiEngines?.perception === 'Manual') {
-          this.startBlankRoomProject(true);
-        }
       });
     });
 
@@ -194,7 +193,8 @@ export class RoomPlannerController {
           emptyBox.style.display = 'none';
           this.clearDetectionCanvas();
         }
-        this.onToast('Foto carregada! Escolha o ambiente, informe a medida e clique em Analisar Cômodo.');
+        warmUpRoomBackend();
+        this.onToast('Foto carregada! Escolha o ambiente, informe a medida e clique em Analisar Foto.');
       };
       reader.readAsDataURL(file);
     };
@@ -812,7 +812,7 @@ export class RoomPlannerController {
       }
 
       if (statusPill) {
-        statusPill.textContent = `Proposta 3D gerada em ${result.elapsedSec}s (${result.aiEngines.architect})`;
+        statusPill.textContent = `Proposta 3D gerada em ${result.elapsedSec}s`;
       }
 
       this.refreshSummaryDisplay();
@@ -821,9 +821,9 @@ export class RoomPlannerController {
         particleCount: 55,
         spread: 65,
         origin: { y: 0.7 },
-        colors: ['#00843D', '#f5a623', '#002776'],
+        colors: ['#1d4d38', '#b67b3e', '#1a1916'],
       });
-      this.onToast('Cômodo analisado! Veja a proposta 3D e ajuste medidas se desejar.');
+      this.onToast('Ambiente analisado! Veja a proposta 3D e ajuste medidas se desejar.');
     } catch (err: any) {
       console.error('[RoomPlannerController] Analysis error:', err);
       const msg = err?.message || 'Não foi possível concluir a análise do cômodo no momento. Tente novamente em instantes.';
@@ -831,7 +831,7 @@ export class RoomPlannerController {
       this.onToast(msg);
     } finally {
       if (btn) btn.disabled = false;
-      if (btnText) btnText.textContent = '🔍 Analisar Cômodo e Gerar Proposta 3D';
+      if (btnText) btnText.textContent = 'Analisar Foto e Gerar Proposta 3D';
     }
   }
 
