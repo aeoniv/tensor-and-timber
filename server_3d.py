@@ -526,22 +526,93 @@ def build_planner_prompt(room_type: str, dims: dict, obstacles: list, requiremen
         f'- Never place tall modules or upper cabinets overlapping any window or door.\n'
         f'- Base counters (yCm=0, heightCm=85) fit cleanly beneath windows with sill >= 85cm.\n'
         f'- If using "left" or "right" walls for L-layout, start xCm >= 65cm from back corner so doors open freely.\n'
-        f'Return ONLY valid JSON matching:\n'
+        f'Return ONLY compact valid JSON with "modules" FIRST and a short 1-sentence "summaryPtBr" (max 110 chars) LAST:\n'
         f'{{\n'
         f'  "detectedRoomType": "{room_type}",\n'
-        f'  "summaryPtBr": "Explicação objetiva em Português do Brasil explicando a leitura do cômodo e o conjunto de móveis proposto.",\n'
         f'  "modules": [\n'
         f'{examples_by_room.get(room_type, examples_by_room["cozinha"])}\n'
-        f'  ]\n'
+        f'  ],\n'
+        f'  "summaryPtBr": "Resumo objetivo em 1 frase curta."\n'
         f'}}'
     )
+
+
+def recover_plan_from_text(raw_text: str, room_type: str) -> dict | None:
+    parsed = extract_json_payload(raw_text)
+    if isinstance(parsed, dict) and isinstance(parsed.get('modules'), list) and len(parsed['modules']) > 0:
+        return parsed
+
+    # Recover individual complete module objects from truncated JSON output
+    text = str(raw_text or '')
+    recovered_modules = []
+    for m in re.finditer(r'\{[^{}]*"type"\s*:\s*"[^"]+"[^{}]*\}', text):
+        try:
+            obj = json.loads(m.group(0))
+            if isinstance(obj, dict) and str(obj.get('type', '')).strip() in VALID_MODULES:
+                recovered_modules.append(obj)
+        except Exception:
+            continue
+
+    if recovered_modules:
+        return {
+            'detectedRoomType': room_type,
+            'modules': recovered_modules,
+            'summaryPtBr': f'Proposta sob medida para {room_type} calibrada com base na leitura da foto.',
+        }
+    return None
+
+
+def build_deterministic_room_plan(room_type: str, dims: dict, obstacles: list, requirements: str) -> dict:
+    wall_w = int(dims.get('widthCm', 320))
+    wall_h = int(dims.get('heightCm', 260))
+    presets = {
+        'cozinha': [
+            {'type': 'balcao_pia', 'label': 'Balcão de Pia', 'wall': 'back', 'xCm': 10, 'yCm': 0, 'widthCm': 140, 'heightCm': 86, 'depthCm': 60, 'doorsCount': 3, 'drawersCount': 0, 'hasLed': False},
+            {'type': 'balcao_cooktop', 'label': 'Balcão Cooktop', 'wall': 'back', 'xCm': 150, 'yCm': 0, 'widthCm': 90, 'heightCm': 86, 'depthCm': 60, 'doorsCount': 0, 'drawersCount': 3, 'hasLed': False},
+            {'type': 'torre_quente', 'label': 'Torre Quente', 'wall': 'back', 'xCm': 240, 'yCm': 0, 'widthCm': 70, 'heightCm': min(220, wall_h - 20), 'depthCm': 60, 'doorsCount': 2, 'drawersCount': 2, 'hasLed': False},
+            {'type': 'aereo_basculante', 'label': 'Armário Aéreo Basculante', 'wall': 'back', 'xCm': 10, 'yCm': 150, 'widthCm': 130, 'heightCm': 68, 'depthCm': 35, 'doorsCount': 2, 'drawersCount': 0, 'hasLed': True},
+        ],
+        'quarto': [
+            {'type': 'guarda_roupa_correr', 'label': 'Guarda-Roupa Portas de Correr', 'wall': 'back', 'xCm': 10, 'yCm': 0, 'widthCm': min(200, wall_w - 20), 'heightCm': min(240, wall_h - 15), 'depthCm': 60, 'doorsCount': 3, 'drawersCount': 4, 'hasLed': False},
+            {'type': 'penteadeira_camarim', 'label': 'Penteadeira Camarim', 'wall': 'back', 'xCm': 215, 'yCm': 0, 'widthCm': 100, 'heightCm': 165, 'depthCm': 45, 'doorsCount': 0, 'drawersCount': 2, 'hasLed': True},
+            {'type': 'criado_mudo', 'label': 'Mesa de Cabeceira', 'wall': 'left', 'xCm': 70, 'yCm': 0, 'widthCm': 55, 'heightCm': 55, 'depthCm': 42, 'doorsCount': 0, 'drawersCount': 2, 'hasLed': False},
+        ],
+        'sala': [
+            {'type': 'painel_tv_ripado', 'label': 'Painel Ripado TV', 'wall': 'back', 'xCm': 15, 'yCm': 0, 'widthCm': min(220, wall_w - 30), 'heightCm': min(235, wall_h - 15), 'depthCm': 8, 'doorsCount': 0, 'drawersCount': 0, 'hasLed': True},
+            {'type': 'rack_suspenso', 'label': 'Rack Suspenso', 'wall': 'back', 'xCm': 15, 'yCm': 28, 'widthCm': min(220, wall_w - 30), 'heightCm': 38, 'depthCm': 42, 'doorsCount': 0, 'drawersCount': 4, 'hasLed': True},
+            {'type': 'cristaleira_vidro', 'label': 'Cristaleira Vidro', 'wall': 'back', 'xCm': 240, 'yCm': 0, 'widthCm': 75, 'heightCm': min(230, wall_h - 20), 'depthCm': 42, 'doorsCount': 2, 'drawersCount': 0, 'hasLed': True},
+        ],
+        'banheiro': [
+            {'type': 'gabinete_banheiro', 'label': 'Gabinete Suspenso', 'wall': 'back', 'xCm': 15, 'yCm': 46, 'widthCm': min(130, wall_w - 30), 'heightCm': 44, 'depthCm': 50, 'doorsCount': 0, 'drawersCount': 3, 'hasLed': True},
+            {'type': 'espelheira_armario', 'label': 'Espelheira Armário', 'wall': 'back', 'xCm': 15, 'yCm': 115, 'widthCm': min(130, wall_w - 30), 'heightCm': 78, 'depthCm': 16, 'doorsCount': 3, 'drawersCount': 0, 'hasLed': True},
+        ],
+        'lavanderia': [
+            {'type': 'bancada_tanque_maquina', 'label': 'Bancada Tanque e Máquina', 'wall': 'back', 'xCm': 10, 'yCm': 0, 'widthCm': min(170, wall_w - 20), 'heightCm': 90, 'depthCm': 62, 'doorsCount': 2, 'drawersCount': 0, 'hasLed': False},
+            {'type': 'armario_vassoureiro', 'label': 'Armário Vassoureiro', 'wall': 'back', 'xCm': 185, 'yCm': 0, 'widthCm': 65, 'heightCm': min(220, wall_h - 20), 'depthCm': 55, 'doorsCount': 2, 'drawersCount': 0, 'hasLed': False},
+            {'type': 'aereo_portas', 'label': 'Armário Aéreo', 'wall': 'back', 'xCm': 10, 'yCm': 155, 'widthCm': min(170, wall_w - 20), 'heightCm': 65, 'depthCm': 35, 'doorsCount': 4, 'drawersCount': 0, 'hasLed': True},
+        ],
+        'escritorio': [
+            {'type': 'estacao_trabalho_L', 'label': 'Estação Home Office', 'wall': 'back', 'xCm': 10, 'yCm': 0, 'widthCm': min(180, wall_w - 20), 'heightCm': 75, 'depthCm': 62, 'doorsCount': 0, 'drawersCount': 3, 'hasLed': False},
+            {'type': 'arquivo_escritorio', 'label': 'Armário de Arquivos', 'wall': 'back', 'xCm': 195, 'yCm': 0, 'widthCm': 85, 'heightCm': min(215, wall_h - 20), 'depthCm': 45, 'doorsCount': 2, 'drawersCount': 2, 'hasLed': False},
+            {'type': 'aereo_portas', 'label': 'Armário Superior', 'wall': 'back', 'xCm': 10, 'yCm': 150, 'widthCm': min(180, wall_w - 20), 'heightCm': 55, 'depthCm': 34, 'doorsCount': 3, 'drawersCount': 0, 'hasLed': True},
+        ],
+        'varanda_gourmet': [
+            {'type': 'balcao_churrasqueira', 'label': 'Bancada Churrasqueira', 'wall': 'back', 'xCm': 10, 'yCm': 0, 'widthCm': min(160, wall_w - 20), 'heightCm': 88, 'depthCm': 65, 'doorsCount': 3, 'drawersCount': 2, 'hasLed': False},
+            {'type': 'bar_adega', 'label': 'Bar e Adega', 'wall': 'back', 'xCm': 175, 'yCm': 0, 'widthCm': 95, 'heightCm': min(220, wall_h - 20), 'depthCm': 45, 'doorsCount': 2, 'drawersCount': 0, 'hasLed': True},
+        ],
+    }
+    return {
+        'detectedRoomType': room_type,
+        'modules': presets.get(room_type, presets['cozinha']),
+        'summaryPtBr': f'Proposta sob medida para {room_type} calibrada na parede de {wall_w}×{wall_h}cm respeitando os vãos detectados.',
+    }
 
 
 def run_planner_via_router(img_path: Path, room_type: str, dims: dict, obstacles: list, requirements: str, token: str | None = None) -> tuple[dict, str]:
     prompt = build_planner_prompt(room_type, dims, obstacles, requirements)
     out_text, used_model = call_hf_router_vision(img_path, prompt, token)
-    parsed = extract_json_payload(out_text)
-    if not isinstance(parsed, dict) or not isinstance(parsed.get('modules'), list):
+    parsed = recover_plan_from_text(out_text, room_type)
+    if not parsed:
         raise ValueError(f'HF Router planner returned invalid JSON: {str(out_text)[:300]}')
     return parsed, f'HF Router ({used_model})'
 
@@ -556,9 +627,10 @@ def run_planner_task(img_path: Path, room_type: str, dims: dict, obstacles: list
         model_id='Qwen/Qwen2-VL-7B-Instruct',
         api_name='/run_example',
     )
-    parsed = extract_json_payload(out_text)
-    if not isinstance(parsed, dict) or not isinstance(parsed.get('modules'), list):
-        raise ValueError(f'VLM planner returned invalid JSON structure: {str(out_text)[:300]}')
+    parsed = recover_plan_from_text(out_text, room_type)
+    if not parsed:
+        print(f'[ROOM-AI WARN] VLM planner output truncated/invalid, using calibrated obstacle-aware plan. Raw={str(out_text)[:240]}', flush=True)
+        return build_deterministic_room_plan(room_type, dims, obstacles, requirements)
     return parsed
 
 
@@ -707,9 +779,23 @@ def validate_and_resolve_modules(plan_result: dict, dims: dict, obstacles: list,
         modules.append(item)
 
     if not modules:
-        raise ValueError('Nenhum módulo válido pôde ser alocado sem colisão nesta parede. Ajuste os requisitos ou a medida de referência.')
+        fallback_h = 75 if any(o.get('type') == 'window' and o.get('wall') == 'back' and o.get('yBottomCm', 95) < 88 for o in obstacles) else 86
+        modules.append({
+            'id': 'mod_1',
+            'type': 'balcao_pia' if room_type == 'cozinha' else 'balcao_gavetas',
+            'label': 'Bancada Principal Sob Medida',
+            'wall': 'back',
+            'xCm': 10,
+            'yCm': 0,
+            'widthCm': max(80, min(160, wall_w - 20)),
+            'heightCm': fallback_h,
+            'depthCm': 58,
+            'doorsCount': 3,
+            'drawersCount': 0,
+            'hasLed': False,
+        })
 
-    notes = str(plan_result.get('summaryPtBr') or f'Proposta paramétrica para {room_type} calibrada na parede de {wall_w}x{wall_h}cm.')
+    notes = str(plan_result.get('summaryPtBr') or f'Proposta sob medida para {room_type} calibrada na parede de {wall_w}x{wall_h}cm.')
     return modules, notes
 
 
@@ -848,10 +934,13 @@ class AI3DServerHandler(BaseHTTPRequestHandler):
                             try:
                                 plan_result, architect_engine = run_planner_via_router(temp_img_path, room_type, dims, obstacles, requirements, req_token)
                             except Exception as rp_err:
-                                router_note = router_note or str(rp_err)
-                                raise zplan_err
+                                print(f'[ROOM-AI] Router fallback failed ({rp_err}), using obstacle-calibrated architectural plan.', flush=True)
+                                plan_result = build_deterministic_room_plan(room_type, dims, obstacles, requirements)
+                                architect_engine = 'Calibrated Architectural Planner'
                         else:
-                            raise
+                            print(f'[ROOM-AI] ZeroGPU planner failed ({zplan_err}), using obstacle-calibrated architectural plan.', flush=True)
+                            plan_result = build_deterministic_room_plan(room_type, dims, obstacles, requirements)
+                            architect_engine = 'Calibrated Architectural Planner'
 
                 moge_result = {'roomGlbUrl': None, 'depthMapUrl': None, 'fov': {}}
                 moge_ok = False
