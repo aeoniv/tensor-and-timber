@@ -691,6 +691,53 @@ def validate_and_resolve_modules(plan_result: dict, dims: dict, obstacles: list,
         ]
         return pair in layered_pairs
 
+    ergonomic_specs = {
+        'balcao_pia': (80, 180, 0, 86, 60),
+        'balcao_cooktop': (70, 120, 0, 86, 60),
+        'balcao_gavetas': (60, 120, 0, 86, 60),
+        'balcao_lava_loucas': (65, 90, 0, 86, 60),
+        'balcao_canto_L': (90, 120, 0, 86, 60),
+        'balcao_churrasqueira': (110, 200, 0, 88, 65),
+        'balcao_atendimento_comercial': (120, 240, 0, 108, 60),
+        'ilha_gourmet': (120, 220, 0, 90, 80),
+        'aereo_portas': (70, 180, 148, 68, 35),
+        'aereo_basculante': (70, 160, 148, 68, 35),
+        'aereo_canto_L': (75, 110, 148, 68, 35),
+        'fechamento_teto': (80, wall_w, max(195, wall_h - 45), min(45, max(25, wall_h - 215)), 40),
+        'torre_quente': (65, 80, 0, min(220, wall_h - 18), 60),
+        'nicho_geladeira': (80, 100, 0, min(225, wall_h - 15), 70),
+        'cristaleira_vidro': (60, 100, 0, min(220, wall_h - 18), 42),
+        'guarda_roupa_correr': (140, 280, 0, min(238, wall_h - 15), 60),
+        'guarda_roupa_abrir': (120, 260, 0, min(238, wall_h - 15), 58),
+        'closet_cabideiro_aberto': (120, 260, 0, min(235, wall_h - 15), 55),
+        'cama_bau_planejada': (138, 198, 0, 60, 195),
+        'criado_mudo': (45, 65, 0, 55, 42),
+        'painel_cabeceira': (140, 280, 0, min(230, wall_h - 18), 10),
+        'cabeceira_estofada': (140, 260, 0, 130, 12),
+        'penteadeira_camarim': (85, 130, 0, 165, 45),
+        'sapateira_prateleiras': (60, 120, 0, min(200, wall_h - 20), 38),
+        'bancada_estudo': (110, 200, 0, 75, 60),
+        'estacao_trabalho_L': (120, 210, 0, 75, 62),
+        'arquivo_escritorio': (65, 110, 0, min(215, wall_h - 20), 45),
+        'painel_tv_ripado': (150, 280, 0, min(235, wall_h - 15), 10),
+        'painel_muxarabi': (80, 200, 0, min(235, wall_h - 15), 12),
+        'rack_suspenso': (140, 260, 28, 38, 42),
+        'estante_nichos': (60, 140, 0, min(215, wall_h - 20), 38),
+        'aparador_buffet': (110, 200, 0, 82, 45),
+        'bar_adega': (75, 130, 0, min(220, wall_h - 18), 45),
+        'gabinete_banheiro': (70, 160, 46, 44, 50),
+        'espelheira_armario': (70, 160, 115, 78, 16),
+        'armario_vassoureiro': (60, 90, 0, min(220, wall_h - 18), 55),
+        'bancada_tanque_maquina': (120, 210, 0, 90, 62),
+        'mesa_retratil': (90, 150, 0, 75, 60),
+    }
+    singleton_types = {
+        'balcao_pia', 'balcao_cooktop', 'balcao_canto_L', 'torre_quente', 'ilha_gourmet',
+        'nicho_geladeira', 'estacao_trabalho_L', 'cama_bau_planejada', 'bancada_tanque_maquina',
+        'gabinete_banheiro', 'espelheira_armario', 'balcao_churrasqueira',
+    }
+    seen_singletons = set()
+
     modules = []
     for raw in plan_result.get('modules', []):
         if not isinstance(raw, dict):
@@ -698,23 +745,31 @@ def validate_and_resolve_modules(plan_result: dict, dims: dict, obstacles: list,
         mtype = str(raw.get('type', '')).strip()
         if mtype not in VALID_MODULES:
             continue
+        if mtype in singleton_types:
+            if mtype in seen_singletons:
+                continue
+            seen_singletons.add(mtype)
 
         wall = str(raw.get('wall', 'back')).strip().lower()
-        if wall not in ('back', 'left', 'right', 'center'):
+        if mtype == 'ilha_gourmet':
+            wall = 'center'
+        elif wall not in ('back', 'left', 'right'):
             wall = 'back'
 
+        min_w, max_w, def_y, def_h, def_d = ergonomic_specs.get(mtype, (60, 160, 0, 86, 58))
         max_span = wall_w if wall in ('back', 'center') else min(280, room_d)
-        x_cm = round(clamp(float(raw.get('xCm', 0) if raw.get('xCm') is not None else float(raw.get('xStartRatio', 0.05)) * max_span), 0, max(0, max_span - 35)))
-        width_cm = round(clamp(float(raw.get('widthCm', 90) if raw.get('widthCm') is not None else float(raw.get('widthRatio', 0.3)) * max_span), 35, max_span))
+        raw_w = float(raw.get('widthCm', (min_w + max_w) / 2) if raw.get('widthCm') is not None else float(raw.get('widthRatio', 0.3)) * max_span)
+        width_cm = round(clamp(raw_w, min(min_w, max_span), min(max_w, max_span)))
+        x_cm = round(clamp(float(raw.get('xCm', 0) if raw.get('xCm') is not None else float(raw.get('xStartRatio', 0.05)) * max_span), 0, max(0, max_span - width_cm)))
         if x_cm + width_cm > max_span:
-            width_cm = max(35, max_span - x_cm)
+            x_cm = max(0, max_span - width_cm)
 
-        y_cm = round(clamp(float(raw.get('yCm', 0)), 0, max(0, wall_h - 35)))
-        height_cm = round(clamp(float(raw.get('heightCm', 86)), 25, max(25, wall_h - y_cm)))
-        depth_cm = round(clamp(float(raw.get('depthCm', 58)), 6, 205))
+        y_cm = def_y
+        height_cm = round(clamp(def_h, 25, max(25, wall_h - y_cm)))
+        depth_cm = def_d
         doors_count = int(clamp(float(raw.get('doorsCount', 2)), 0, 6))
         drawers_count = int(clamp(float(raw.get('drawersCount', 0)), 0, 8))
-        z_cm = round(clamp(float(raw.get('zCm', 155)), 120, max(130, room_d - 80))) if wall == 'center' else None
+        z_cm = round(clamp(float(raw.get('zCm', 160)), 135, max(145, room_d - 85))) if wall == 'center' else None
 
         # Corner clearance se modulo lateral comeca em cima de armario de fundo
         if wall == 'left':
