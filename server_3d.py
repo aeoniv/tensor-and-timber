@@ -399,7 +399,9 @@ def calibrate_room_geometry(det_result: dict, img_size: tuple[int, int], ref_cm:
         wall_width_cm = round(clamp(wall_height_cm / aspect_hw, 150, 680))
     else:
         wall_width_cm = round(clamp(ref_cm, 120, 750))
-        wall_height_cm = round(clamp(wall_width_cm * aspect_hw, 245, 290))
+        # Portrait phone photos distort raw box aspect > 1.0; keep ceiling height realistic
+        eff_aspect = min(aspect_hw, 0.86) if img_h > img_w else aspect_hw
+        wall_height_cm = round(clamp(wall_width_cm * eff_aspect, 250, 280))
 
     room_depth_cm = round(clamp(wall_width_cm * 1.08, 220, 580))
 
@@ -457,6 +459,54 @@ def calibrate_room_geometry(det_result: dict, img_size: tuple[int, int], ref_cm:
     return dims, [wx1, wy1, wx2, wy2], obstacles
 
 
+def compute_wall_free_zones(dims: dict, obstacles: list) -> dict:
+    wall_w = int(dims.get('widthCm', 320))
+
+    def subtract_intervals(total_w: int, blocked: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        if not blocked:
+            return [(0, total_w)]
+        merged = []
+        for s, e in sorted(blocked):
+            s = max(0, min(total_w, int(s)))
+            e = max(0, min(total_w, int(e)))
+            if e <= s:
+                continue
+            if merged and s <= merged[-1][1] + 4:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        free = []
+        cur = 0
+        for s, e in merged:
+            if s - cur >= 40:
+                free.append((cur, s))
+            cur = max(cur, e)
+        if total_w - cur >= 40:
+            free.append((cur, total_w))
+        return free
+
+    back_doors = [(o['xStartCm'] - 5, o['xEndCm'] + 5) for o in obstacles if o.get('wall') == 'back' and o.get('type') == 'door']
+    back_windows = [(o['xStartCm'] - 4, o['xEndCm'] + 4) for o in obstacles if o.get('wall') == 'back' and o.get('type') == 'window']
+    low_windows = [(o['xStartCm'] - 4, o['xEndCm'] + 4) for o in obstacles if o.get('wall') == 'back' and o.get('type') == 'window' and o.get('yBottomCm', 100) < 72]
+
+    base_free = subtract_intervals(wall_w, back_doors + low_windows)
+    upper_free = subtract_intervals(wall_w, back_doors + back_windows)
+
+    plumbing_obs = [o for o in obstacles if o.get('wall') == 'back' and o.get('type') == 'plumbing']
+    plumbing_x = round((plumbing_obs[0]['xStartCm'] + plumbing_obs[0]['xEndCm']) / 2) if plumbing_obs else None
+
+    left_blocked = any(o.get('wall') == 'left' and o.get('type') == 'door' for o in obstacles)
+    right_blocked = any(o.get('wall') == 'right' and o.get('type') == 'door' for o in obstacles)
+
+    return {
+        'base_free': base_free,
+        'upper_free': upper_free,
+        'plumbing_x': plumbing_x,
+        'left_free': not left_blocked,
+        'right_free': not right_blocked,
+    }
+
+
 def build_planner_prompt(room_type: str, dims: dict, obstacles: list, requirements: str) -> str:
     allowed_by_room = {
         'cozinha': 'balcao_pia, balcao_gavetas, balcao_cooktop, balcao_canto_L, balcao_lava_loucas, ilha_gourmet, aereo_portas, aereo_basculante, aereo_canto_L, fechamento_teto, torre_quente, nicho_geladeira, cristaleira_vidro, mesa_retratil',
@@ -468,71 +518,42 @@ def build_planner_prompt(room_type: str, dims: dict, obstacles: list, requiremen
         'varanda_gourmet': 'balcao_churrasqueira, balcao_pia, balcao_canto_L, balcao_lava_loucas, bar_adega, ilha_gourmet, aereo_portas, cristaleira_vidro, painel_muxarabi',
     }
 
-    examples_by_room = {
-        'cozinha': (
-            '    {"type": "balcao_pia", "label": "Balcão de Pia", "wall": "back", "xCm": 10, "yCm": 0, "widthCm": 140, "heightCm": 86, "depthCm": 60, "doorsCount": 3, "drawersCount": 0, "hasLed": false},\n'
-            '    {"type": "balcao_cooktop", "label": "Balcão Cooktop 4 Bocas", "wall": "back", "xCm": 150, "yCm": 0, "widthCm": 90, "heightCm": 86, "depthCm": 60, "doorsCount": 0, "drawersCount": 3, "hasLed": false},\n'
-            '    {"type": "torre_quente", "label": "Torre Quente Forno/Micro", "wall": "back", "xCm": 240, "yCm": 0, "widthCm": 70, "heightCm": 220, "depthCm": 60, "doorsCount": 2, "drawersCount": 2, "hasLed": false},\n'
-            '    {"type": "aereo_basculante", "label": "Armário Aéreo Basculante", "wall": "back", "xCm": 10, "yCm": 150, "widthCm": 130, "heightCm": 68, "depthCm": 35, "doorsCount": 2, "drawersCount": 0, "hasLed": true}'
-        ),
-        'quarto': (
-            '    {"type": "guarda_roupa_correr", "label": "Guarda-Roupa 3 Portas de Correr", "wall": "back", "xCm": 10, "yCm": 0, "widthCm": 200, "heightCm": 240, "depthCm": 60, "doorsCount": 3, "drawersCount": 4, "hasLed": false},\n'
-            '    {"type": "penteadeira_camarim", "label": "Penteadeira Camarim c/ Espelho LED", "wall": "back", "xCm": 215, "yCm": 0, "widthCm": 100, "heightCm": 165, "depthCm": 45, "doorsCount": 0, "drawersCount": 2, "hasLed": true},\n'
-            '    {"type": "cama_bau_planejada", "label": "Cama Baú Casal Planejada", "wall": "left", "xCm": 70, "yCm": 0, "widthCm": 145, "heightCm": 60, "depthCm": 195, "doorsCount": 0, "drawersCount": 2, "hasLed": false}'
-        ),
-        'sala': (
-            '    {"type": "painel_tv_ripado", "label": "Painel Ripado TV c/ Fita LED", "wall": "back", "xCm": 15, "yCm": 0, "widthCm": 220, "heightCm": 235, "depthCm": 8, "doorsCount": 0, "drawersCount": 0, "hasLed": true},\n'
-            '    {"type": "rack_suspenso", "label": "Rack Suspenso 4 Gavetões", "wall": "back", "xCm": 15, "yCm": 28, "widthCm": 220, "heightCm": 38, "depthCm": 42, "doorsCount": 0, "drawersCount": 4, "hasLed": true},\n'
-            '    {"type": "cristaleira_vidro", "label": "Cristaleira Vidro c/ LED", "wall": "back", "xCm": 240, "yCm": 0, "widthCm": 75, "heightCm": 235, "depthCm": 42, "doorsCount": 2, "drawersCount": 0, "hasLed": true}'
-        ),
-        'banheiro': (
-            '    {"type": "gabinete_banheiro", "label": "Gabinete Suspenso c/ Cuba Esculpida", "wall": "back", "xCm": 20, "yCm": 46, "widthCm": 130, "heightCm": 44, "depthCm": 50, "doorsCount": 0, "drawersCount": 3, "hasLed": true},\n'
-            '    {"type": "espelheira_armario", "label": "Espelheira Armário c/ LED", "wall": "back", "xCm": 20, "yCm": 115, "widthCm": 130, "heightCm": 78, "depthCm": 16, "doorsCount": 3, "drawersCount": 0, "hasLed": true},\n'
-            '    {"type": "estante_nichos", "label": "Torre de Nichos Toalheiro", "wall": "back", "xCm": 155, "yCm": 0, "widthCm": 45, "heightCm": 210, "depthCm": 35, "doorsCount": 1, "drawersCount": 0, "hasLed": false}'
-        ),
-        'lavanderia': (
-            '    {"type": "bancada_tanque_maquina", "label": "Bancada Tanque + Nicho Lava e Seca", "wall": "back", "xCm": 10, "yCm": 0, "widthCm": 180, "heightCm": 90, "depthCm": 62, "doorsCount": 2, "drawersCount": 0, "hasLed": false},\n'
-            '    {"type": "armario_vassoureiro", "label": "Armário Alto Vassoureiro/Aspirador", "wall": "back", "xCm": 195, "yCm": 0, "widthCm": 70, "heightCm": 225, "depthCm": 55, "doorsCount": 2, "drawersCount": 0, "hasLed": false},\n'
-            '    {"type": "aereo_portas", "label": "Armário Aéreo Produtos", "wall": "back", "xCm": 10, "yCm": 155, "widthCm": 180, "heightCm": 65, "depthCm": 35, "doorsCount": 4, "drawersCount": 0, "hasLed": true}'
-        ),
-        'escritorio': (
-            '    {"type": "estacao_trabalho_L", "label": "Mesa Estação Home Office c/ Gaveteiro", "wall": "back", "xCm": 10, "yCm": 0, "widthCm": 180, "heightCm": 75, "depthCm": 62, "doorsCount": 0, "drawersCount": 3, "hasLed": false},\n'
-            '    {"type": "arquivo_escritorio", "label": "Armário Alto Arquivos & Pastas", "wall": "back", "xCm": 195, "yCm": 0, "widthCm": 95, "heightCm": 220, "depthCm": 45, "doorsCount": 2, "drawersCount": 2, "hasLed": false},\n'
-            '    {"type": "aereo_portas", "label": "Nichos e Armário Superior", "wall": "back", "xCm": 10, "yCm": 150, "widthCm": 180, "heightCm": 55, "depthCm": 34, "doorsCount": 3, "drawersCount": 0, "hasLed": true}'
-        ),
-        'varanda_gourmet': (
-            '    {"type": "balcao_churrasqueira", "label": "Bancada Churrasqueira e Cervejeira", "wall": "back", "xCm": 10, "yCm": 0, "widthCm": 160, "heightCm": 88, "depthCm": 65, "doorsCount": 3, "drawersCount": 2, "hasLed": false},\n'
-            '    {"type": "bar_adega", "label": "Bar Adega & Taças c/ LED", "wall": "back", "xCm": 175, "yCm": 0, "widthCm": 100, "heightCm": 220, "depthCm": 45, "doorsCount": 2, "drawersCount": 0, "hasLed": true},\n'
-            '    {"type": "ilha_gourmet", "label": "Ilha Gourmet Bancada Cascata", "wall": "center", "xCm": 60, "zCm": 165, "yCm": 0, "widthCm": 160, "heightCm": 92, "depthCm": 85, "doorsCount": 3, "drawersCount": 0, "hasLed": false}'
-        ),
-    }
-
+    zones = compute_wall_free_zones(dims, obstacles)
     obs_lines = [
         f"- {o['type']} on {o['wall']} wall: x={o['xStartCm']}..{o['xEndCm']}cm, y={o['yBottomCm']}..{o['yTopCm']}cm"
         for o in obstacles
     ]
     obs_summary = '\n'.join(obs_lines) if obs_lines else '- None detected on main back wall'
-    user_req = requirements.strip() if requirements.strip() else f'Projeto completo funcional de {room_type} planejada'
+    base_str = ', '.join(f'{s}..{e}cm' for s, e in zones['base_free']) or 'none'
+    upper_str = ', '.join(f'{s}..{e}cm' for s, e in zones['upper_free']) or 'none'
+    plumb_str = f'Plumbing point detected at x={zones["plumbing_x"]}cm -> center sink/wet cabinet near x={zones["plumbing_x"]}cm.' if zones['plumbing_x'] is not None else 'No specific plumbing pipe detected.'
+    side_str = f'Side walls available for L-shape: left={zones["left_free"]}, right={zones["right_free"]}.'
+
+    user_req = requirements.strip() if requirements.strip() else f'Projeto sob medida funcional para {room_type}, aproveitando exatamente a geometria visível na foto.'
 
     return (
-        f'You are a senior Brazilian custom cabinetry architect (móveis projetados).\n'
-        f'Room type: {room_type}. Calibrated back wall size: width={dims["widthCm"]}cm, height={dims["heightCm"]}cm, room depth={dims["depthCm"]}cm.\n'
-        f'Detected architectural obstacles:\n{obs_summary}\n'
-        f'Client requirements: {user_req}\n'
-        f'Allowed module types for this room: {allowed_by_room.get(room_type, allowed_by_room["cozinha"])}.\n'
-        f'Allowed walls: "back" (main wall x=0..{dims["widthCm"]}cm), "left" (left wall if space needed for L-shape), "right" (right wall), or "center" (only for ilha_gourmet with zCm ~ 150..180).\n'
-        f'Architectural rules:\n'
-        f'- Design 3 to 5 varied, complementary modules tailored strictly to THIS room photo and user prompt.\n'
-        f'- Never place tall modules or upper cabinets overlapping any window or door.\n'
-        f'- Base counters (yCm=0, heightCm=85) fit cleanly beneath windows with sill >= 85cm.\n'
-        f'- If using "left" or "right" walls for L-layout, start xCm >= 65cm from back corner so doors open freely.\n'
+        f'You are a senior Brazilian custom cabinetry architect analyzing THIS SPECIFIC empty room photo.\n'
+        f'Room type: {room_type}. Back wall: width={dims["widthCm"]}cm, height={dims["heightCm"]}cm, depth={dims["depthCm"]}cm.\n'
+        f'Detected architectural elements:\n{obs_summary}\n'
+        f'Computed SAFE FREE ZONES on back wall:\n'
+        f'- Base/floor modules (yCm=0, heightCm=80..88): {base_str}\n'
+        f'- Upper/tall modules (yCm>=145 or heightCm>=180): {upper_str}\n'
+        f'- {plumb_str}\n'
+        f'- {side_str}\n'
+        f'Client request (MUST prioritize every item requested here): {user_req}\n'
+        f'Allowed module types: {allowed_by_room.get(room_type, allowed_by_room["cozinha"])}.\n'
+        f'Strict spatial rules:\n'
+        f'1. Carefully inspect the actual photo geometry (room width, corners, ceiling height, windows, doors, side walls) and design 3 to 6 modules CUSTOMIZED to THIS exact room and client request.\n'
+        f'2. Do NOT use generic fixed widths; size widths to fill the SAFE FREE ZONES cleanly without gaps or collisions (xCm + widthCm <= {dims["widthCm"]}cm on back wall).\n'
+        f'3. NEVER place tall cabinets or upper cabinets overlapping windows or doors. Base counters fit under windows if sill >= 80cm.\n'
+        f'4. Use "left" or "right" wall (starting xCm >= 65cm) if the room needs an L-layout or back wall is blocked by openings. Use "center" (zCm=160) ONLY for ilha_gourmet.\n'
         f'Return ONLY compact valid JSON with "modules" FIRST and a short 1-sentence "summaryPtBr" (max 110 chars) LAST:\n'
         f'{{\n'
         f'  "detectedRoomType": "{room_type}",\n'
         f'  "modules": [\n'
-        f'{examples_by_room.get(room_type, examples_by_room["cozinha"])}\n'
+        f'    {{"type": "<allowed_type>", "label": "<nome PT-BR>", "wall": "back|left|right|center", "xCm": <int>, "yCm": <int>, "widthCm": <int>, "heightCm": <int>, "depthCm": <int>, "doorsCount": <int>, "drawersCount": <int>, "hasLed": <bool>}}\n'
         f'  ],\n'
-        f'  "summaryPtBr": "Resumo objetivo em 1 frase curta."\n'
+        f'  "summaryPtBr": "<1 frase curta descrevendo o layout criado para esta foto>"\n'
         f'}}'
     )
 
@@ -601,9 +622,21 @@ def build_deterministic_room_plan(room_type: str, dims: dict, obstacles: list, r
             {'type': 'bar_adega', 'label': 'Bar e Adega', 'wall': 'back', 'xCm': 175, 'yCm': 0, 'widthCm': 95, 'heightCm': min(220, wall_h - 20), 'depthCm': 45, 'doorsCount': 2, 'drawersCount': 0, 'hasLed': True},
         ],
     }
+    mods = list(presets.get(room_type, presets['cozinha']))
+    req_low = (requirements or '').lower()
+    if room_type in ('cozinha', 'varanda_gourmet'):
+        if 'ilha' in req_low and not any(m['type'] == 'ilha_gourmet' for m in mods):
+            mods.append({'type': 'ilha_gourmet', 'label': 'Ilha Gourmet Central', 'wall': 'center', 'xCm': max(30, (wall_w - 160) // 2), 'zCm': 160, 'yCm': 0, 'widthCm': min(160, wall_w - 60), 'heightCm': 90, 'depthCm': 80, 'doorsCount': 3, 'drawersCount': 0, 'hasLed': False})
+        if 'geladeira' in req_low and not any(m['type'] == 'nicho_geladeira' for m in mods):
+            mods.append({'type': 'nicho_geladeira', 'label': 'Nicho Geladeira', 'wall': 'left', 'xCm': 70, 'yCm': 0, 'widthCm': 85, 'heightCm': min(225, wall_h - 15), 'depthCm': 70, 'doorsCount': 2, 'drawersCount': 0, 'hasLed': False})
+        if 'cristaleira' in req_low and not any(m['type'] == 'cristaleira_vidro' for m in mods):
+            mods.append({'type': 'cristaleira_vidro', 'label': 'Cristaleira Vidro', 'wall': 'right', 'xCm': 70, 'yCm': 0, 'widthCm': 75, 'heightCm': min(220, wall_h - 20), 'depthCm': 42, 'doorsCount': 2, 'drawersCount': 0, 'hasLed': True})
+        if ('em l' in req_low or 'canto' in req_low) and not any(m['type'] == 'balcao_canto_L' for m in mods):
+            mods[0] = {'type': 'balcao_canto_L', 'label': 'Balcão Canto em L', 'wall': 'back', 'xCm': 0, 'yCm': 0, 'widthCm': 100, 'heightCm': 86, 'depthCm': 60, 'doorsCount': 2, 'drawersCount': 0, 'hasLed': False}
+
     return {
         'detectedRoomType': room_type,
-        'modules': presets.get(room_type, presets['cozinha']),
+        'modules': mods,
         'summaryPtBr': f'Proposta sob medida para {room_type} calibrada na parede de {wall_w}×{wall_h}cm respeitando os vãos detectados.',
     }
 
@@ -631,6 +664,8 @@ def run_planner_task(img_path: Path, room_type: str, dims: dict, obstacles: list
     if not parsed:
         print(f'[ROOM-AI WARN] VLM planner output truncated/invalid, using calibrated obstacle-aware plan. Raw={str(out_text)[:240]}', flush=True)
         return build_deterministic_room_plan(room_type, dims, obstacles, requirements)
+    proposed_summary = [(m.get('type'), m.get('wall'), m.get('xCm'), m.get('widthCm')) for m in parsed.get('modules', []) if isinstance(m, dict)]
+    print(f'[ROOM-AI] VLM proposed {len(proposed_summary)} modules: {proposed_summary}', flush=True)
     return parsed
 
 
